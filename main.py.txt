@@ -1,0 +1,370 @@
+import sqlite3
+import logging
+from aiogram import Bot, Dispatcher, executor, types
+from aiogram.contrib.fsm_storage.memory import MemoryStorage
+from aiogram.dispatcher import FSMContext
+from aiogram.dispatcher.filters.state import State, StatesGroup
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+# --- CONFIGURATION (YOUR CREDENTIALS PRE-FILLED) ---
+API_TOKEN = "8820297260:AAEa-1SIudgMAjQu7oadtWvMj4KjYVWfsyQ"
+ADMIN_IDS = [7673953719]
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=API_TOKEN)
+storage = MemoryStorage()
+dp = Dispatcher(bot, storage=storage)
+
+# --- DATABASE SETUP ---
+def init_db():
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    
+    # Users Table
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            balance REAL DEFAULT 0.0
+        )
+    """)
+    
+    # Settings Table (Stores dynamic rates)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value REAL
+        )
+    """)
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('gmail_rate', 0.70)")
+    cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('ig_rate', 0.70)")
+
+    # Submissions Table
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS submissions (
+            sub_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            acc_type TEXT,
+            credentials TEXT
+        )
+    """)
+
+    # Withdrawals Table
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS withdrawals (
+            wid INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            amount REAL,
+            net_amount REAL,
+            bep20_address TEXT,
+            status TEXT DEFAULT 'Pending'
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+init_db()
+
+# --- HELPER FUNCTIONS ---
+def get_rate(acc_type):
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT value FROM settings WHERE key = ?", (acc_type,))
+    row = cursor.fetchone()
+    conn.close()
+    return row[0] if row else 0.70
+
+def update_rate(acc_type, new_val):
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("UPDATE settings SET value = ? WHERE key = ?", (new_val, acc_type))
+    conn.commit()
+    conn.close()
+
+# --- STATES ---
+class SubmitState(StatesGroup):
+    waiting_for_creds = State()
+
+class WithdrawState(StatesGroup):
+    waiting_for_address = State()
+
+class AdminState(StatesGroup):
+    set_gmail_rate = State()
+    set_ig_rate = State()
+
+# --- KEYBOARDS ---
+def main_menu(user_id):
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("📥 Submit Gmail", callback_data="sub_gmail"),
+        InlineKeyboardButton("📥 Submit Instagram", callback_data="sub_ig")
+    )
+    kb.add(
+        InlineKeyboardButton("💰 My Dashboard", callback_data="dashboard"),
+        InlineKeyboardButton("💸 Withdraw Funds", callback_data="withdraw")
+    )
+    if user_id in ADMIN_IDS:
+        kb.add(InlineKeyboardButton("🔐 Admin Panel", callback_data="admin_panel"))
+    return kb
+
+# --- HANDLERS ---
+@dp.message_handler(commands=['start'])
+async def cmd_start(message: types.Message):
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR IGNORE INTO users (user_id, username, balance) VALUES (?, ?, 0.0)", 
+                   (message.from_user.id, message.from_user.username))
+    conn.commit()
+    conn.close()
+    
+    await message.answer(
+        "👋 **Welcome to Quick Accs Exchange Bot!**\n\n"
+        "Submit your Gmail or Instagram accounts safely, earn balances, and withdraw via Binance BEP-20.\n"
+        "Choose an option below:",
+        reply_markup=main_menu(message.from_user.id),
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query_handler(lambda c: c.data == "dashboard")
+async def show_dashboard(callback: types.CallbackQuery):
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT balance FROM users WHERE user_id = ?", (callback.from_user.id,))
+    row = cursor.fetchone()
+    balance = row[0] if row else 0.0
+
+    cursor.execute("SELECT COUNT(*) FROM submissions WHERE user_id = ?", (callback.from_user.id,))
+    total_subs = cursor.fetchone()[0]
+    conn.close()
+
+    await callback.message.edit_text(
+        f"📊 **Your Dashboard**\n\n"
+        f"👤 Telegram ID: `{callback.from_user.id}`\n"
+        f"💰 Current Balance: **${balance:.2f}**\n"
+        f"📦 Total Accounts Submitted: **{total_subs}**\n\n"
+        f"Current Payout Rates:\n"
+        f"• Gmail: `${get_rate('gmail_rate')}`\n"
+        f"• Instagram: `${get_rate('ig_rate')}`",
+        reply_markup=main_menu(callback.from_user.id),
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query_handler(lambda c: c.data in ["sub_gmail", "sub_ig"])
+async def start_submission(callback: types.CallbackQuery, state: FSMContext):
+    acc_type = "Gmail" if callback.data == "sub_gmail" else "Instagram"
+    async with state.proxy() as data:
+        data['acc_type'] = acc_type
+    
+    await SubmitState.waiting_for_creds.set()
+    await callback.message.edit_text(
+        f"📥 **Submit {acc_type} Account**\n\n"
+        f"Please send your credentials in format:\n`email:password`\n\n"
+        f"*(You can submit multiple lines or one by one)*",
+        parse_mode="Markdown"
+    )
+
+@dp.message_handler(state=SubmitState.waiting_for_creds)
+async def process_submission(message: types.Message, state: FSMContext):
+    async with state.proxy() as data:
+        acc_type = data['acc_type']
+    
+    creds = message.text.strip()
+    rate = get_rate('gmail_rate') if acc_type == "Gmail" else get_rate('ig_rate')
+
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("INSERT INTO submissions (user_id, acc_type, credentials) VALUES (?, ?, ?)",
+                   (message.from_user.id, acc_type, creds))
+    sub_id = cursor.lastrowid
+    
+    # Auto-add balance for submission based on admin rate
+    cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (rate, message.from_user.id))
+    conn.commit()
+    conn.close()
+
+    await state.finish()
+    await message.answer(
+        f"✅ **Account Successfully Registered!**\n\n"
+        f"• Type: {acc_type}\n"
+        f"• Credentials: `{creds}`\n"
+        f"• Telegram User ID: `{message.from_user.id}`\n"
+        f"• Submission/Bot ID: `#SUB-{sub_id}`\n"
+        f"• Credited to balance: **+${rate:.2f}**",
+        reply_markup=main_menu(message.from_user.id),
+        parse_mode="Markdown"
+    )
+
+@dp.callback_query_handler(lambda c: c.data == "withdraw")
+async def start_withdrawal(callback: types.CallbackQuery):
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT balance FROM users WHERE user_id = ?", (callback.from_user.id,))
+    row = cursor.fetchone()
+    conn.close()
+    
+    balance = row[0] if row else 0.0
+    if balance < 5.0:
+        return await callback.answer(f"❌ Minimum withdrawal is $5.00! Your balance is ${balance:.2f}", show_alert=True)
+    
+    await WithdrawState.waiting_for_address.set()
+    await callback.message.edit_text(
+        f"💸 **Withdrawal Request**\n\n"
+        f"Your Balance: **${balance:.2f}**\n"
+        f"Please send your **Binance BEP-20 (BSC)** wallet address:",
+        parse_mode="Markdown"
+    )
+
+@dp.message_handler(state=WithdrawState.waiting_for_address)
+async def process_withdrawal(message: types.Message, state: FSMContext):
+    address = message.text.strip()
+    user_id = message.from_user.id
+
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
+    balance = cursor.fetchone()[0]
+
+    if balance < 5.0:
+        conn.close()
+        await state.finish()
+        return await message.answer("❌ Balance is below the $5.00 minimum limit.", reply_markup=main_menu(user_id))
+
+    # Calculate 2% fee
+    fee = balance * 0.02
+    net_amount = balance - fee
+
+    # Deduct balance and record withdrawal request
+    cursor.execute("UPDATE users SET balance = 0.0 WHERE user_id = ?", (user_id,))
+    cursor.execute("INSERT INTO withdrawals (user_id, amount, net_amount, bep20_address, status) VALUES (?, ?, ?, ?, 'Pending')",
+                   (user_id, balance, net_amount, address))
+    conn.commit()
+    conn.close()
+
+    await state.finish()
+    await message.answer(
+        f"✅ **Withdrawal Requested Successfully!**\n\n"
+        f"• Gross Amount: ${balance:.2f}\n"
+        f"• Withdrawal Fee (2%): -${fee:.2f}\n"
+        f"• Net Payout: **${net_amount:.2f}**\n"
+        f"• Network: Binance BEP-20\n"
+        f"• Address: `{address}`\n\n"
+        f"Status: Pending Admin Approval.",
+        reply_markup=main_menu(user_id),
+        parse_mode="Markdown"
+    )
+
+# --- ADMIN PANEL ---
+@dp.callback_query_handler(lambda c: c.data == "admin_panel")
+async def admin_panel(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        return await callback.answer("Access Denied!", show_alert=True)
+    
+    kb = InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        InlineKeyboardButton("📋 View Pending Withdrawals", callback_data="admin_withdrawals"),
+        InlineKeyboardButton("⚙️ Set Account Rates", callback_data="admin_rates"),
+        InlineKeyboardButton("🔙 Back to Main Menu", callback_data="dashboard")
+    )
+    await callback.message.edit_text("🔐 **Admin Control Panel**", reply_markup=kb, parse_mode="Markdown")
+
+@dp.callback_query_handler(lambda c: c.data == "admin_withdrawals")
+async def view_withdrawals(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS: return
+    
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT wid, user_id, net_amount, bep20_address FROM withdrawals WHERE status = 'Pending'")
+    rows = cursor.fetchall()
+    conn.close()
+
+    if not rows:
+        return await callback.message.edit_text("No pending withdrawals found.", reply_markup=main_menu(callback.from_user.id))
+
+    for row in rows:
+        wid, uid, net, addr = row
+        kb = InlineKeyboardMarkup(row_width=2)
+        kb.add(
+            InlineKeyboardButton("✅ Approve", callback_data=f"w_app_{wid}_{uid}"),
+            InlineKeyboardButton("❌ Reject", callback_data=f"w_rej_{wid}_{uid}")
+        )
+        await callback.message.answer(
+            f"🔔 **Pending Withdrawal #{wid}**\n"
+            f"• User ID: `{uid}`\n"
+            f"• Net Payout: **${net:.2f}**\n"
+            f"• BEP-20 Address:\n`{addr}`",
+            reply_markup=kb,
+            parse_mode="Markdown"
+        )
+
+@dp.callback_query_handler(lambda c: c.data.startswith("w_app_") or c.data.startswith("w_rej_"))
+async def handle_withdrawal_action(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS: return
+    
+    parts = callback.data.split("_")
+    action = parts[1]
+    wid = parts[2]
+    uid = parts[3]
+
+    conn = sqlite3.connect("bot_database.db")
+    cursor = conn.cursor()
+    
+    if action == "app":
+        cursor.execute("UPDATE withdrawals SET status = 'Approved' WHERE wid = ?", (wid,))
+        conn.commit()
+        conn.close()
+        await callback.message.edit_text(f"✅ Withdrawal #{wid} has been **Approved**.")
+        await bot.send_message(uid, f"🎉 Your withdrawal request **#W-{wid}** has been approved and paid via Binance BEP-20!")
+    else:
+        cursor.execute("SELECT amount FROM withdrawals WHERE wid = ?", (wid,))
+        amt = cursor.fetchone()[0]
+        cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amt, uid))
+        cursor.execute("UPDATE withdrawals SET status = 'Rejected' WHERE wid = ?", (wid,))
+        conn.commit()
+        conn.close()
+        await callback.message.edit_text(f"❌ Withdrawal #{wid} has been **Rejected** and funds refunded.")
+        await bot.send_message(uid, f"⚠️ Your withdrawal request **#W-{wid}** was rejected. Funds have been returned to your balance.")
+
+@dp.callback_query_handler(lambda c: c.data == "admin_rates")
+async def admin_rates_menu(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS: return
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton(f"Gmail Rate: ${get_rate('gmail_rate')}", callback_data="set_g_rate"),
+        InlineKeyboardButton(f"IG Rate: ${get_rate('ig_rate')}", callback_data="set_i_rate"),
+        InlineKeyboardButton("🔙 Back", callback_data="admin_panel")
+    )
+    await callback.message.edit_text("⚙️ Click a rate to update it:", reply_markup=kb)
+
+@dp.callback_query_handler(lambda c: c.data == "set_g_rate")
+async def ask_g_rate(callback: types.CallbackQuery, state: FSMContext):
+    await AdminState.set_gmail_rate.set()
+    await callback.message.answer("Send the new payout rate for Gmail accounts (e.g., `0.70`):")
+
+@dp.message_handler(state=AdminState.set_gmail_rate)
+async def save_g_rate(message: types.Message, state: FSMContext):
+    try:
+        val = float(message.text.strip())
+        update_rate('gmail_rate', val)
+        await state.finish()
+        await message.answer(f"✅ Gmail rate successfully updated to ${val:.2f}!")
+    except ValueError:
+        await message.answer("❌ Invalid number. Send a numeric value like 0.70:")
+
+@dp.callback_query_handler(lambda c: c.data == "set_i_rate")
+async def ask_i_rate(callback: types.CallbackQuery, state: FSMContext):
+    await AdminState.set_ig_rate.set()
+    await callback.message.answer("Send the new payout rate for Instagram accounts (e.g., `0.70`):")
+
+@dp.message_handler(state=AdminState.set_ig_rate)
+async def save_i_rate(message: types.Message, state: FSMContext):
+    try:
+        val = float(message.text.strip())
+        update_rate('ig_rate', val)
+        await state.finish()
+        await message.answer(f"✅ Instagram rate successfully updated to ${val:.2f}!")
+    except ValueError:
+        await message.answer("❌ Invalid number. Send a numeric value like 0.70:")
+
+# --- RUN BOT ---
+if __name__ == '__main__':
+    executor.start_polling(dp, skip_updates=True)
